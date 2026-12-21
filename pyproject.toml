@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nextark-one-door"
+version = "0.1.0"
+description = "Hardware-aware hybrid AI front door (Assess -> Propose -> Approve) unifying local $0 weights, optional cloud burst, and Forever Brain sovereign memory."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "NextArk (Demon Fox Collectibles LLC)"}]
+
+[project.scripts]
+one-door = "nextark_one_door.cli:main"
+one-door-mcp = "nextark_one_door.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

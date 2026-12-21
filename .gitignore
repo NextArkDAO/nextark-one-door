@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.sqlite3
+*.bak
+.DS_Store
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+media/
