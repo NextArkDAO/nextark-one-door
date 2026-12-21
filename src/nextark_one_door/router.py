@@ -19,10 +19,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .approve import DEFAULT_STATE_DIR, load_approved_config
 from .memory import ForeverBrainBridge
+
+RouteAdvisorFn = Callable[[str, str], Optional[Dict[str, Any]]]
 
 AIRLOCK_KEYWORDS = (
     "sanctuary",
@@ -62,6 +64,8 @@ class RouteDecision:
     airlock_locked: bool
     reason: str
     estimated_saved_usd: float
+    classifier: str = "heuristic"
+    confidence: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -88,15 +92,25 @@ def decide_route(
     config: Dict[str, Any],
     payload: Dict[str, Any],
     headers: Optional[Dict[str, str]] = None,
+    *,
+    advisor: Optional[RouteAdvisorFn] = None,
 ) -> RouteDecision:
-    """Pure, deterministic 3-lane routing decision with fail-closed Airlock."""
+    """Pure, deterministic 3-lane routing decision with fail-closed Airlock.
+
+    Optional typed System-One advisor (e.g. Jev or local 4B classifier) operates
+    as a ONE-WAY safety ratchet:
+      - Can UPGRADE gray-area private prompts to `airlock` (even if cloud burst
+        was requested).
+      - Can NEVER downgrade a hard-locked Airlock prompt to `cloud_burst`.
+      - Fails gracefully back to deterministic heuristic routing on error.
+    """
     hdrs = {k.lower(): v for k, v in (headers or {}).items()}
     lanes = config.get("lanes", {})
     req_model = str(payload.get("model") or "").strip().lower()
     prompt_text = _extract_prompt_text(payload)
     low_text = prompt_text.lower()
 
-    # 1. Fail-closed Airlock check FIRST — overrides any cloud_burst request
+    # 1. Fail-closed Airlock check FIRST — overrides any cloud_burst request or advisor
     airlock_header = hdrs.get("x-nextark-airlock", "").strip().lower() in ("1", "true", "yes", "on")
     airlock_model = req_model in ("one-door/airlock", "airlock")
     airlock_keyword = next((kw for kw in AIRLOCK_KEYWORDS if kw in low_text), None)
@@ -116,11 +130,40 @@ def decide_route(
             airlock_locked=True,
             reason=reason,
             estimated_saved_usd=0.015,
+            classifier="heuristic",
+            confidence=1.0,
+        )
+
+    # 1b. Optional typed System-One advisor (Jev / local 4B) — one-way Airlock upgrade ratchet
+    advice: Optional[Dict[str, Any]] = None
+    if advisor is not None:
+        try:
+            raw_advice = advisor(prompt_text, req_model)
+            if isinstance(raw_advice, dict):
+                advice = raw_advice
+        except Exception:
+            advice = None
+
+    if advice and str(advice.get("lane", "")).strip().lower() == "airlock":
+        lane_cfg = lanes.get("airlock") or lanes.get("local") or {}
+        clf = str(advice.get("classifier") or "jev")
+        conf = float(advice.get("confidence", 0.9))
+        why = str(advice.get("reason") or f"Upgraded to Airlock by {clf} typed classifier")
+        return RouteDecision(
+            lane="airlock",
+            provider=str(lane_cfg.get("provider", "local")),
+            endpoint=str(lane_cfg.get("endpoint", "http://127.0.0.1:11434/v1")),
+            model=str(lane_cfg.get("model", "gemma4:e4b")),
+            airlock_locked=True,
+            reason=why,
+            estimated_saved_usd=0.015,
+            classifier=clf,
+            confidence=conf,
         )
 
     # 2. Explicit Cloud Burst lane (only when NOT Airlock-locked)
     req_lane_hdr = hdrs.get("x-nextark-lane", "").strip().lower()
-    want_burst = (
+    explicit_burst = (
         req_model in ("one-door/cloud", "one-door/burst", "cloud_burst")
         or req_lane_hdr in ("cloud", "cloud_burst", "burst")
         or (
@@ -128,16 +171,30 @@ def decide_route(
             and any(h in low_text for h in BURST_HINTS)
         )
     )
-    if want_burst and "cloud_burst" in lanes:
+    advisor_burst = bool(
+        advice
+        and str(advice.get("lane", "")).strip().lower() == "cloud_burst"
+        and float(advice.get("confidence", 0.0)) >= 0.75
+    )
+    if (explicit_burst or advisor_burst) and "cloud_burst" in lanes:
         lane_cfg = lanes["cloud_burst"]
+        clf = str(advice.get("classifier") or "jev") if (advisor_burst and not explicit_burst and advice) else "heuristic"
+        conf = float(advice.get("confidence", 0.85)) if (advisor_burst and not explicit_burst and advice) else 1.0
+        why = (
+            str(advice.get("reason") or f"Routed to cloud burst by {clf} typed classifier")
+            if (advisor_burst and not explicit_burst and advice)
+            else "Routed to optional frontier cloud burst lane"
+        )
         return RouteDecision(
             lane="cloud_burst",
             provider=str(lane_cfg.get("provider", "google_gemini")),
             endpoint=str(lane_cfg.get("endpoint", "")),
             model=str(lane_cfg.get("model", "gemini-2.5-pro")),
             airlock_locked=False,
-            reason="Routed to optional frontier cloud burst lane",
+            reason=why,
             estimated_saved_usd=0.0,
+            classifier=clf,
+            confidence=conf,
         )
 
     # 3. Default $0 Local Weights lane
@@ -150,6 +207,8 @@ def decide_route(
         airlock_locked=False,
         reason="Default $0 local-weights lane",
         estimated_saved_usd=0.015,
+        classifier=str(advice.get("classifier") or "jev") if advice else "heuristic",
+        confidence=float(advice.get("confidence", 1.0)) if advice else 1.0,
     )
 
 

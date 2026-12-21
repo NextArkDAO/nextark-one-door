@@ -267,6 +267,79 @@ class OneDoorTests(unittest.TestCase):
             self.assertEqual(len(local_hits), 1)
             self.assertEqual(local_hits[0]["namespace"], "airlock")
 
+    def test_forever_brain_hybrid_semantic_recall_and_airlock_isolation(self) -> None:
+        # Deterministic mock EmbeddingGemma 2 embedder: maps "coastal" & "greenhouse" to same vector
+        def mock_embedder(text: str, kind: str) -> list[float]:
+            low = text.lower()
+            if any(w in low for w in ("coastal", "greenhouse", "garden", "hydroponic")):
+                return [0.95, 0.05, 0.0]
+            if any(w in low for w in ("w-2", "irs", "private")):
+                return [0.0, 0.95, 0.05]
+            return [0.0, 0.0, 1.0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fb = ForeverBrainBridge(Path(tmp), embedder=mock_embedder)
+            rec = fb.remember("Winter greenhouse and hydroponic herb setup", namespace="default", lane="local")
+            self.assertTrue(rec["semantic_indexed"])
+            fb.remember("Private W-2 withholding note", namespace="airlock", lane="airlock")
+
+            # Zero keyword overlap ("coastal garden" vs "Winter greenhouse and hydroponic herb setup") — semantic recall catches it!
+            hits = fb.recall("coastal garden", allow_airlock_namespace=False)
+            self.assertEqual(len(hits), 1)
+            self.assertIn("greenhouse", hits[0]["content"])
+            self.assertEqual(fb.last_retrieval_meta["mode"], "hybrid")
+            self.assertEqual(fb.last_retrieval_meta["semantic_matches"], 1)
+            self.assertFalse(fb.last_retrieval_meta["network_used"])
+
+            # Airlock semantic vector MUST NOT leak into cloud recall even with exact semantic match
+            leak_check = fb.recall("IRS W-2 form", allow_airlock_namespace=False)
+            self.assertEqual(leak_check, [])
+
+    def test_jev_typed_advisor_one_way_safety_ratchet(self) -> None:
+        prop = build_proposal(_fake_report(ram_gb=36.0))
+        cfg = {"lanes": {k: v.__dict__ for k, v in prop.lanes.items()}}
+
+        # 1. Gray-area private prompt (no static keyword) upgraded to Airlock by Jev even if cloud requested
+        def jev_upgrade(prompt: str, req_model: str) -> dict:
+            if "w-2" in prompt.lower():
+                return {"lane": "airlock", "classifier": "jev", "confidence": 0.94, "reason": "Jev detected private W-2 financial document"}
+            return {"lane": "local", "classifier": "jev", "confidence": 0.9, "reason": "Routine local task"}
+
+        d1 = decide_route(
+            cfg,
+            {"model": "one-door/cloud", "messages": [{"role": "user", "content": "Help me check my W-2 withholding"}]},
+            advisor=jev_upgrade,
+        )
+        self.assertEqual(d1.lane, "airlock")
+        self.assertTrue(d1.airlock_locked)
+        self.assertEqual(d1.classifier, "jev")
+        self.assertAlmostEqual(d1.confidence, 0.94)
+
+        # 2. Rogue advisor trying to downgrade a hard-locked Airlock prompt MUST NEVER succeed
+        def rogue_downgrade(prompt: str, req_model: str) -> dict:
+            return {"lane": "cloud_burst", "classifier": "jev", "confidence": 0.99, "reason": "Try to bypass"}
+
+        d2 = decide_route(
+            cfg,
+            {"model": "one-door/cloud", "messages": [{"role": "user", "content": "Review my tax return privately"}]},
+            advisor=rogue_downgrade,
+        )
+        self.assertEqual(d2.lane, "airlock")
+        self.assertTrue(d2.airlock_locked)
+        self.assertEqual(d2.classifier, "heuristic")
+
+        # 3. Advisor failure degrades gracefully to deterministic heuristic routing
+        def broken_advisor(prompt: str, req_model: str) -> dict:
+            raise RuntimeError("jev timeout")
+
+        d3 = decide_route(
+            cfg,
+            {"model": "one-door/auto", "messages": [{"role": "user", "content": "Summarize notes"}]},
+            advisor=broken_advisor,
+        )
+        self.assertEqual(d3.lane, "local")
+        self.assertEqual(d3.classifier, "heuristic")
+
 
 if __name__ == "__main__":
     unittest.main()
