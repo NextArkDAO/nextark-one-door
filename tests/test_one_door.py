@@ -340,6 +340,23 @@ class OneDoorTests(unittest.TestCase):
         self.assertEqual(d3.lane, "local")
         self.assertEqual(d3.classifier, "heuristic")
 
+    def test_cli_init_generates_antigravity_and_hermes_forever_brain_snippets(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from nextark_one_door.cli import main as cli_main
+
+        for harness in ("antigravity", "hermes"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["init", "--harness", harness, "--port", "4040"])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["harness"], harness)
+            self.assertEqual(out["one_door_proxy_url"], "http://127.0.0.1:4040/v1")
+            raw = json.dumps(out)
+            self.assertIn("nextark-one-door", raw)
+            self.assertIn("forever-brain", raw)
+
 
 if __name__ == "__main__":
     unittest.main()

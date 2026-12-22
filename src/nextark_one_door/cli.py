@@ -55,6 +55,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("status", help="Show current approved One-Door config.")
     sub.add_parser("mcp", help="Run the stdio MCP server (`one-door-mcp`).")
 
+    p_init = sub.add_parser("init", help="Generate drop-in One-Door + Forever Brain config for Antigravity or Hermes.")
+    p_init.add_argument("--harness", required=True, choices=("antigravity", "hermes"), help="Target agent harness.")
+    p_init.add_argument("--port", type=int, default=4040, help="Local One-Door proxy port.")
+    p_init.add_argument("--embedding-url", default="http://127.0.0.1:11434/v1/embeddings", help="Loopback local embedding URL (e.g. EmbeddingGemma 2 / Ollama).")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "assess":
@@ -107,6 +112,56 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "mcp":
         mcp_main()
+        return 0
+
+    if args.cmd == "init":
+        proxy_url = f"http://127.0.0.1:{args.port}/v1"
+        if args.harness == "antigravity":
+            snippet = {
+                "harness": "antigravity",
+                "one_door_proxy_url": proxy_url,
+                "mcpServers": {
+                    "nextark-one-door": {
+                        "command": "one-door-mcp",
+                        "args": [],
+                        "env": {
+                            "NEXTARK_EMBEDDING_URL": args.embedding_url,
+                        },
+                    },
+                    "forever-brain": {
+                        "command": "uvx",
+                        "args": ["forever-brain-mcp==0.1.1"],
+                    },
+                },
+                "notes": "Links NextArk One-Door (3-lane local/Airlock/cloud router) + Forever Brain sovereign memory inside Antigravity.",
+            }
+        else:
+            snippet = {
+                "harness": "hermes",
+                "one_door_proxy_url": proxy_url,
+                "config_yaml_snippet": {
+                    "model": {
+                        "provider": "custom",
+                        "base_url": proxy_url,
+                        "default": "one-door/auto",
+                    },
+                    "mcp_servers": {
+                        "nextark-one-door": {
+                            "command": "one-door-mcp",
+                            "args": [],
+                            "env": {
+                                "NEXTARK_EMBEDDING_URL": args.embedding_url,
+                            },
+                        },
+                        "forever-brain": {
+                            "command": "uvx",
+                            "args": ["forever-brain-mcp==0.1.1"],
+                        },
+                    },
+                },
+                "notes": "Links NextArk One-Door + Forever Brain sovereign memory inside Hermes Agent (Desktop & iOS).",
+            }
+        _print_json(snippet)
         return 0
 
     return 1
